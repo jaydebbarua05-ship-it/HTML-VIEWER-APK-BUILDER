@@ -1,5 +1,6 @@
-
 name: HTML VIEWER APK Builder
+
+run-name: HTML APK Build ${{ inputs.build_id }}
 
 on:
   workflow_dispatch:
@@ -11,7 +12,6 @@ on:
         options:
           - html
           - url
-          - website_zip
 
       app_type:
         description: App Type
@@ -41,11 +41,6 @@ on:
         required: true
         type: string
 
-      website_url:
-        description: Website URL
-        required: false
-        type: string
-
 permissions:
   contents: write
 
@@ -67,8 +62,10 @@ jobs:
           VERSION_NAME: ${{ inputs.version_name }}
           BUILD_ID: ${{ inputs.build_id }}
           CONTENT_TYPE: ${{ inputs.content_type }}
-          WEBSITE_URL: ${{ inputs.website_url }}
+          APP_TYPE: ${{ inputs.app_type }}
         run: |
+          set -e
+
           if [ -z "$APP_NAME" ] || [ -z "$PACKAGE_NAME" ] || [ -z "$VERSION_NAME" ] || [ -z "$BUILD_ID" ]; then
             echo "Required input is missing"
             exit 1
@@ -79,15 +76,23 @@ jobs:
             exit 1
           fi
 
-          if [ "$CONTENT_TYPE" = "url" ]; then
-            if [[ ! "$WEBSITE_URL" =~ ^https?:// ]]; then
-              echo "Please enter a valid Website URL beginning with http:// or https://"
-              exit 1
-            fi
+          if ! [[ "$VERSION_NAME" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
+            echo "Invalid version name"
+            exit 1
           fi
 
           if ! [[ "$BUILD_ID" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-            echo "Build ID contains invalid characters"
+            echo "Invalid Build ID"
+            exit 1
+          fi
+
+          if [[ "$CONTENT_TYPE" != "html" && "$CONTENT_TYPE" != "url" ]]; then
+            echo "Unsupported content type"
+            exit 1
+          fi
+
+          if [[ "$APP_TYPE" != "normal" && "$APP_TYPE" != "website" ]]; then
+            echo "Unsupported app type"
             exit 1
           fi
 
@@ -110,51 +115,34 @@ jobs:
           sdkmanager "platforms;android-35"
           sdkmanager "build-tools;35.0.0"
 
-      - name: Prepare Application
+      - name: Prepare HTML Application
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -e
+
+          SOURCE="build-input/$BUILD_ID/website.html"
+
+          if [ ! -f "$SOURCE" ]; then
+            echo "HTML input file not found: $SOURCE"
+            exit 1
+          fi
+
+          mkdir -p app/src/main/assets
+          mkdir -p app/src/main/res/values
+
+          cp "$SOURCE" app/src/main/assets/index.html
+
+          echo "HTML application prepared successfully."
+
+      - name: Create Gradle Project
         env:
           APP_NAME: ${{ inputs.app_name }}
           PACKAGE_NAME: ${{ inputs.package_name }}
           VERSION_NAME: ${{ inputs.version_name }}
-          BUILD_ID: ${{ inputs.build_id }}
-          CONTENT_TYPE: ${{ inputs.content_type }}
-          WEBSITE_URL: ${{ inputs.website_url }}
         run: |
-          mkdir -p app/src/main/assets
-          mkdir -p app/src/main/res/values
+          set -e
 
-          if [ "$CONTENT_TYPE" = "url" ]; then
-            echo "Building URL based application"
-            if [ -z "$WEBSITE_URL" ]; then
-              echo "Website URL is missing"
-              exit 1
-            fi
-          else
-            SOURCE="build-input/$BUILD_ID/website.html"
-
-            if [ ! -f "$SOURCE" ]; then
-              echo "HTML file not found: $SOURCE"
-              exit 1
-            fi
-
-            cp "$SOURCE" app/src/main/assets/index.html
-          fi
-
-          if [ -d "build-input/$BUILD_ID/images" ]; then
-            cp -r "build-input/$BUILD_ID/images" app/src/main/assets/
-          fi
-
-          if [ -f "build-input/$BUILD_ID/icon.png" ]; then
-            mkdir -p app/src/main/res/mipmap-hdpi
-            cp "build-input/$BUILD_ID/icon.png" app/src/main/res/mipmap-hdpi/ic_launcher.png
-          fi
-
-          echo "App: $APP_NAME"
-          echo "Package: $PACKAGE_NAME"
-          echo "Version: $VERSION_NAME"
-          echo "Build ID: $BUILD_ID"
-
-      - name: Create Gradle Project
-        run: |
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -182,21 +170,32 @@ jobs:
           }
           EOF
 
-          cat > app/build.gradle <<'EOF'
+          python3 - <<'PY'
+          import os
+          from xml.sax.saxutils import escape
+
+          package = os.environ["PACKAGE_NAME"]
+          app_name = os.environ["APP_NAME"]
+          version = os.environ["VERSION_NAME"]
+
+          os.makedirs("app/src/main/res/values", exist_ok=True)
+
+          with open("app/build.gradle", "w") as f:
+              f.write("""
           plugins {
               id 'com.android.application'
           }
 
           android {
-              namespace 'com.htmlviewer.builder'
+              namespace '%s'
               compileSdk 35
 
               defaultConfig {
-                  applicationId 'com.htmlviewer.builder'
+                  applicationId '%s'
                   minSdk 23
                   targetSdk 35
                   versionCode 1
-                  versionName '1.0'
+                  versionName '%s'
               }
 
               compileOptions {
@@ -204,51 +203,38 @@ jobs:
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-          EOF
+          """ % (package, package, version))
 
-          python3 - <<'PY'
-          import os
-          import re
-          from xml.sax.saxutils import escape
-
-          package = os.environ.get("PACKAGE_NAME", "")
-          app_name = os.environ.get("APP_NAME", "")
-          version = os.environ.get("VERSION_NAME", "1.0")
-
-          # Use the user-provided package name in the Android project.
-          p = "app/build.gradle"
-          s = open(p).read()
-          s = s.replace("com.htmlviewer.builder", package)
-          s = s.replace("versionName '1.0'", "versionName '" + version.replace("'", "") + "'")
-          open(p, "w").write(s)
-
-          os.makedirs("app/src/main/res/values", exist_ok=True)
           with open("app/src/main/res/values/strings.xml", "w") as f:
               f.write('<?xml version="1.0" encoding="utf-8"?>\n')
-              f.write("<resources><string name=\"app_name\">" + escape(app_name) + "</string></resources>")
+              f.write('<resources><string name="app_name">%s</string></resources>' % escape(app_name))
           PY
-
-          JAVA_DIR="app/src/main/java/$(echo '${{ inputs.package_name }}' | tr '.' '/')"
-          mkdir -p "$JAVA_DIR"
 
       - name: Create Android Manifest
         run: |
+          mkdir -p app/src/main
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
               <uses-permission android:name="android.permission.INTERNET"/>
+
               <application
                   android:label="@string/app_name"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:usesCleartextTraffic="true"
                   android:hardwareAccelerated="true">
+
                   <activity
                       android:name=".MainActivity"
                       android:configChanges="orientation|screenSize|keyboardHidden"
                       android:exported="true">
+
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
+
                   </activity>
               </application>
           </manifest>
@@ -257,14 +243,14 @@ jobs:
       - name: Create Main Activity
         env:
           PACKAGE_NAME: ${{ inputs.package_name }}
-          CONTENT_TYPE: ${{ inputs.content_type }}
-          WEBSITE_URL: ${{ inputs.website_url }}
         run: |
+          set -e
+
           JAVA_DIR="app/src/main/java/$(echo "$PACKAGE_NAME" | tr '.' '/')"
           mkdir -p "$JAVA_DIR"
 
-          cat > "$JAVA_DIR/MainActivity.java" <<'EOF'
-          package PACKAGE_PLACEHOLDER;
+          cat > "$JAVA_DIR/MainActivity.java" <<EOF
+          package $PACKAGE_NAME;
 
           import android.app.Activity;
           import android.os.Bundle;
@@ -274,6 +260,7 @@ jobs:
           import android.webkit.WebSettings;
 
           public class MainActivity extends Activity {
+
               private WebView webView;
 
               @Override
@@ -294,7 +281,19 @@ jobs:
                   webView.setWebViewClient(new WebViewClient());
                   webView.setWebChromeClient(new WebChromeClient());
 
-                  LOAD_CONTENT
+                  if (savedInstanceState == null) {
+                      webView.loadUrl("file:///android_asset/index.html");
+                  } else {
+                      webView.restoreState(savedInstanceState);
+                  }
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  if (webView != null) {
+                      webView.saveState(outState);
+                  }
               }
 
               @Override
@@ -308,27 +307,13 @@ jobs:
           }
           EOF
 
-          sed -i "s/PACKAGE_PLACEHOLDER/$PACKAGE_NAME/" "$JAVA_DIR/MainActivity.java"
-
-          if [ "$CONTENT_TYPE" = "url" ]; then
-            python3 - "$JAVA_DIR/MainActivity.java" "$WEBSITE_URL" <<'PY'
-          import sys
-          import json
-          p, url = sys.argv[1], sys.argv[2]
-          s = open(p).read()
-          s = s.replace("LOAD_CONTENT", "webView.loadUrl(" + json.dumps(url) + ");")
-          open(p, "w").write(s)
-          PY
-          else
-            sed -i 's/LOAD_CONTENT/webView.loadUrl("file:\/\/\/android_asset\/index.html");/' "$JAVA_DIR/MainActivity.java"
-          fi
-
       - name: Build APK
         run: |
-          gradle assembleDebug
+          gradle --no-daemon assembleDebug
 
       - name: Prepare APK
         run: |
+          set -e
           mkdir -p output
           cp app/build/outputs/apk/debug/app-debug.apk output/HTML-VIEWER-APK.apk
           ls -lh output/HTML-VIEWER-APK.apk
