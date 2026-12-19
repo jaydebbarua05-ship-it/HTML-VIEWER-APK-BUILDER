@@ -83,36 +83,47 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
-          accept-android-sdk-licenses: true
+      - name: Install Android SDK Packages
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Android SDK manager not found"
+            exit 1
+          fi
+
+          echo "Using SDK manager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Prepare HTML Application
         env:
           BUILD_ID: ${{ inputs.build_id }}
-          APP_NAME: ${{ inputs.app_name }}
           PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
           SOURCE="build-input/$BUILD_ID/website.html"
 
           if [ ! -f "$SOURCE" ]; then
             echo "HTML file not found: $SOURCE"
-            echo "Build the APK from the Builder website first."
+            echo "Please build from the Builder website first."
             exit 1
           fi
 
           mkdir -p app/src/main/assets
-          mkdir -p app/src/main/java/$(echo "$PACKAGE_NAME" | tr '.' '/')
           mkdir -p app/src/main/res/values
+
+          JAVA_DIR="app/src/main/java/$(echo "$PACKAGE_NAME" | tr '.' '/')"
+          mkdir -p "$JAVA_DIR"
 
           cp "$SOURCE" app/src/main/assets/index.html
 
-          echo "HTML application prepared successfully."
+          echo "HTML file prepared successfully."
 
       - name: Create Gradle Project
         run: |
@@ -173,24 +184,21 @@ jobs:
           PACKAGE_NAME: ${{ inputs.package_name }}
           VERSION_NAME: ${{ inputs.version_name }}
         run: |
-          cat >> gradle.properties <<EOF
-          appPackage=$PACKAGE_NAME
-          appVersion=$VERSION_NAME
-          EOF
+          echo "appPackage=$PACKAGE_NAME" >> gradle.properties
+          echo "appVersion=$VERSION_NAME" >> gradle.properties
 
-          mkdir -p app/src/main/res/values
+          python3 - <<'PY'
+          import os
+          from xml.sax.saxutils import escape
 
-          cat > app/src/main/res/values/strings.xml <<EOF
-          <resources>
-              <string name="app_name">$APP_NAME</string>
-          </resources>
-          EOF
+          name = escape(os.environ["APP_NAME"])
+          with open("app/src/main/res/values/strings.xml", "w") as f:
+              f.write('<resources><string name="app_name">' + name + '</string></resources>')
+          PY
 
       - name: Create Android Manifest
-        env:
-          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          cat > app/src/main/AndroidManifest.xml <<EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
 
@@ -229,26 +237,15 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.WebChromeClient;
-          import android.view.View;
-          import android.view.Window;
-          import android.view.WindowManager;
 
           public class MainActivity extends Activity {
-
               private WebView webView;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
 
-                  requestWindowFeature(Window.FEATURE_NO_TITLE);
-                  getWindow().setFlags(
-                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                      WindowManager.LayoutParams.FLAG_FULLSCREEN
-                  );
-
                   webView = new WebView(this);
-
                   webView.getSettings().setJavaScriptEnabled(true);
                   webView.getSettings().setDomStorageEnabled(true);
                   webView.getSettings().setAllowFileAccess(true);
@@ -258,7 +255,6 @@ jobs:
                   webView.setWebChromeClient(new WebChromeClient());
 
                   setContentView(webView);
-
                   webView.loadUrl("file:///android_asset/index.html");
               }
 
@@ -277,14 +273,9 @@ jobs:
         run: gradle --no-daemon assembleDebug
 
       - name: Prepare APK
-        env:
-          BUILD_ID: ${{ inputs.build_id }}
         run: |
           mkdir -p output
-
-          cp app/build/outputs/apk/debug/app-debug.apk \
-            output/HTML-VIEWER-APK.apk
-
+          cp app/build/outputs/apk/debug/app-debug.apk output/HTML-VIEWER-APK.apk
           ls -lh output/HTML-VIEWER-APK.apk
 
       - name: Publish APK Release
