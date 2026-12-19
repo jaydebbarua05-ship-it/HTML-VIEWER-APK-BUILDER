@@ -1,4 +1,5 @@
-name: HTML TOOL PRO APK Builder
+
+name: HTML VIEWER APK Builder
 
 on:
   workflow_dispatch:
@@ -59,19 +60,52 @@ jobs:
         with:
           ref: main
 
+      - name: Validate Inputs
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          BUILD_ID: ${{ inputs.build_id }}
+          CONTENT_TYPE: ${{ inputs.content_type }}
+          WEBSITE_URL: ${{ inputs.website_url }}
+        run: |
+          if [ -z "$APP_NAME" ] || [ -z "$PACKAGE_NAME" ] || [ -z "$VERSION_NAME" ] || [ -z "$BUILD_ID" ]; then
+            echo "Required input is missing"
+            exit 1
+          fi
+
+          if ! [[ "$PACKAGE_NAME" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]]; then
+            echo "Invalid package name"
+            exit 1
+          fi
+
+          if [ "$CONTENT_TYPE" = "url" ]; then
+            if [[ ! "$WEBSITE_URL" =~ ^https?:// ]]; then
+              echo "Please enter a valid Website URL beginning with http:// or https://"
+              exit 1
+            fi
+          fi
+
+          if ! [[ "$BUILD_ID" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Build ID contains invalid characters"
+            exit 1
+          fi
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
+      - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Install Android SDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Build Tools
+      - name: Install Android SDK Packages
         run: |
           sdkmanager "platforms;android-35"
           sdkmanager "build-tools;35.0.0"
@@ -86,14 +120,14 @@ jobs:
           WEBSITE_URL: ${{ inputs.website_url }}
         run: |
           mkdir -p app/src/main/assets
-          mkdir -p app/src/main/java
           mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/res/mipmap-hdpi
-
-          echo "$APP_NAME" > app_name.txt
 
           if [ "$CONTENT_TYPE" = "url" ]; then
-            echo "$WEBSITE_URL" > app/src/main/assets/start_url.txt
+            echo "Building URL based application"
+            if [ -z "$WEBSITE_URL" ]; then
+              echo "Website URL is missing"
+              exit 1
+            fi
           else
             SOURCE="build-input/$BUILD_ID/website.html"
 
@@ -110,18 +144,16 @@ jobs:
           fi
 
           if [ -f "build-input/$BUILD_ID/icon.png" ]; then
+            mkdir -p app/src/main/res/mipmap-hdpi
             cp "build-input/$BUILD_ID/icon.png" app/src/main/res/mipmap-hdpi/ic_launcher.png
           fi
 
+          echo "App: $APP_NAME"
           echo "Package: $PACKAGE_NAME"
           echo "Version: $VERSION_NAME"
-          echo "Build: $BUILD_ID"
+          echo "Build ID: $BUILD_ID"
 
       - name: Create Gradle Project
-        env:
-          PACKAGE_NAME: ${{ inputs.package_name }}
-          APP_NAME: ${{ inputs.app_name }}
-          VERSION_NAME: ${{ inputs.version_name }}
         run: |
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -131,6 +163,7 @@ jobs:
                   gradlePluginPortal()
               }
           }
+
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
@@ -138,7 +171,8 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "HTMLTOOLPRO"
+
+          rootProject.name = "HTMLViewerBuilder"
           include ':app'
           EOF
 
@@ -154,15 +188,15 @@ jobs:
           }
 
           android {
-              namespace System.getenv("PACKAGE_NAME")
+              namespace 'com.htmlviewer.builder'
               compileSdk 35
 
               defaultConfig {
-                  applicationId System.getenv("PACKAGE_NAME")
+                  applicationId 'com.htmlviewer.builder'
                   minSdk 23
                   targetSdk 35
                   versionCode 1
-                  versionName System.getenv("VERSION_NAME")
+                  versionName '1.0'
               }
 
               compileOptions {
@@ -172,11 +206,32 @@ jobs:
           }
           EOF
 
-          mkdir -p "app/src/main/java/$(echo "$PACKAGE_NAME" | tr '.' '/')"
+          python3 - <<'PY'
+          import os
+          import re
+          from xml.sax.saxutils import escape
+
+          package = os.environ.get("PACKAGE_NAME", "")
+          app_name = os.environ.get("APP_NAME", "")
+          version = os.environ.get("VERSION_NAME", "1.0")
+
+          # Use the user-provided package name in the Android project.
+          p = "app/build.gradle"
+          s = open(p).read()
+          s = s.replace("com.htmlviewer.builder", package)
+          s = s.replace("versionName '1.0'", "versionName '" + version.replace("'", "") + "'")
+          open(p, "w").write(s)
+
+          os.makedirs("app/src/main/res/values", exist_ok=True)
+          with open("app/src/main/res/values/strings.xml", "w") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n')
+              f.write("<resources><string name=\"app_name\">" + escape(app_name) + "</string></resources>")
+          PY
+
+          JAVA_DIR="app/src/main/java/$(echo '${{ inputs.package_name }}' | tr '.' '/')"
+          mkdir -p "$JAVA_DIR"
 
       - name: Create Android Manifest
-        env:
-          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -188,6 +243,7 @@ jobs:
                   android:hardwareAccelerated="true">
                   <activity
                       android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -198,20 +254,11 @@ jobs:
           </manifest>
           EOF
 
-          python3 - <<'PY'
-          import os
-          from xml.sax.saxutils import escape
-          name = escape(os.environ["APP_NAME"])
-          os.makedirs("app/src/main/res/values", exist_ok=True)
-          with open("app/src/main/res/values/strings.xml", "w") as f:
-              f.write('<?xml version="1.0" encoding="utf-8"?>\n')
-              f.write('<resources><string name="app_name">'+name+'</string></resources>')
-          PY
-
       - name: Create Main Activity
         env:
           PACKAGE_NAME: ${{ inputs.package_name }}
           CONTENT_TYPE: ${{ inputs.content_type }}
+          WEBSITE_URL: ${{ inputs.website_url }}
         run: |
           JAVA_DIR="app/src/main/java/$(echo "$PACKAGE_NAME" | tr '.' '/')"
           mkdir -p "$JAVA_DIR"
@@ -227,7 +274,7 @@ jobs:
           import android.webkit.WebSettings;
 
           public class MainActivity extends Activity {
-              WebView webView;
+              private WebView webView;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -247,24 +294,12 @@ jobs:
                   webView.setWebViewClient(new WebViewClient());
                   webView.setWebChromeClient(new WebChromeClient());
 
-                  try {
-                      java.io.BufferedReader reader =
-                          new java.io.BufferedReader(
-                              new java.io.InputStreamReader(
-                                  getAssets().open("start_url.txt")
-                              )
-                          );
-                      String url = reader.readLine();
-                      reader.close();
-                      webView.loadUrl(url);
-                  } catch (Exception e) {
-                      webView.loadUrl("file:///android_asset/index.html");
-                  }
+                  LOAD_CONTENT
               }
 
               @Override
               public void onBackPressed() {
-                  if (webView.canGoBack()) {
+                  if (webView != null && webView.canGoBack()) {
                       webView.goBack();
                   } else {
                       super.onBackPressed();
@@ -275,16 +310,17 @@ jobs:
 
           sed -i "s/PACKAGE_PLACEHOLDER/$PACKAGE_NAME/" "$JAVA_DIR/MainActivity.java"
 
-          if [ "$CONTENT_TYPE" != "url" ]; then
-            sed -i '/getAssets().open("start_url.txt")/,+5d' "$JAVA_DIR/MainActivity.java"
-            python3 - "$JAVA_DIR/MainActivity.java" <<'PY'
+          if [ "$CONTENT_TYPE" = "url" ]; then
+            python3 - "$JAVA_DIR/MainActivity.java" "$WEBSITE_URL" <<'PY'
           import sys
-          p=sys.argv[1]
-          s=open(p).read()
-          s=s.replace('try {\n                  } catch (Exception e) {\n                      webView.loadUrl("file:///android_asset/index.html");\n                  }',
-                      'webView.loadUrl("file:///android_asset/index.html");')
-          open(p,'w').write(s)
+          import json
+          p, url = sys.argv[1], sys.argv[2]
+          s = open(p).read()
+          s = s.replace("LOAD_CONTENT", "webView.loadUrl(" + json.dumps(url) + ");")
+          open(p, "w").write(s)
           PY
+          else
+            sed -i 's/LOAD_CONTENT/webView.loadUrl("file:\/\/\/android_asset\/index.html");/' "$JAVA_DIR/MainActivity.java"
           fi
 
       - name: Build APK
@@ -294,14 +330,16 @@ jobs:
       - name: Prepare APK
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/debug/app-debug.apk output/HTML-TOOL-PRO.apk
-          ls -lh output/
+          cp app/build/outputs/apk/debug/app-debug.apk output/HTML-VIEWER-APK.apk
+          ls -lh output/HTML-VIEWER-APK.apk
 
-      - name: Publish Direct APK Download
+      - name: Publish APK Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ inputs.build_id }}
-          name: HTML TOOL PRO APK ${{ inputs.build_id }}
-          files: output/HTML-TOOL-PRO.apk
+          name: HTML VIEWER APK ${{ inputs.build_id }}
+          files: output/HTML-VIEWER-APK.apk
           make_latest: false
           fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
