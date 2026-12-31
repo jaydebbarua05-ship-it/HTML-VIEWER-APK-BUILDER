@@ -70,7 +70,7 @@ jobs:
           PACKAGE_NAME: ${{ inputs.package_name }}
           CONTENT_TYPE: ${{ inputs.content_type }}
         run: |
-          [[ "$BUILD_ID" =~ ^[a-fA-F0-9-]{1,64}$ ]] || exit 1
+          [[ "$BUILD_ID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || exit 1
           [[ "$PACKAGE_NAME" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || exit 1
           case "$CONTENT_TYPE" in
             html|url|website_zip) ;;
