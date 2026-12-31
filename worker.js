@@ -1,36 +1,36 @@
 
-const CORS_HEADERS = {
+const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  "Access-Control-Max-Age": "86400"
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Cache-Control": "no-store"
 };
 
 const API = "https://api.github.com";
 
-function json(data, status = 200) {
+function reply(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
-      ...CORS_HEADERS,
+      ...CORS,
       "Content-Type": "application/json; charset=utf-8"
     }
   });
 }
 
-function githubHeaders(env) {
+function ghHeaders(env) {
   return {
     "Authorization": `Bearer ${env.GITHUB_TOKEN}`,
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "HTML-TOOL-PRO-Worker"
+    "User-Agent": "HTML-TOOL-PRO"
   };
 }
 
-function config(env) {
+function getConfig(env) {
   if (!env.GH_OWNER || !env.GH_REPO ||
       !env.GH_BRANCH || !env.GITHUB_TOKEN) {
-    throw new Error("Cloudflare variables or GITHUB_TOKEN are missing.");
+    throw new Error("Cloudflare GitHub settings are missing.");
   }
 
   return {
@@ -40,85 +40,72 @@ function config(env) {
   };
 }
 
-function validBuildId(id) {
+function validId(id) {
   return typeof id === "string" &&
-    /^[a-fA-F0-9-]{1,64}$/.test(id);
+    /^[a-f0-9-]{1,64}$/i.test(id);
 }
 
 function encodePath(path) {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
-function bytesToBase64(bytes) {
-  let result = "";
-  const chunkSize = 0x8000;
-
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    result += String.fromCharCode(
-      ...bytes.subarray(i, i + chunkSize)
+function toBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(
+      ...bytes.subarray(i, i + 8192)
     );
   }
-
-  return btoa(result);
+  return btoa(binary);
 }
 
-async function uploadToGitHub(env, path, bytes) {
-  const cfg = config(env);
+async function uploadFile(env, path, bytes) {
+  const c = getConfig(env);
 
-  const url =
-    `${API}/repos/${cfg.owner}/${cfg.repo}/contents/${encodePath(path)}`;
+  const url = `${API}/repos/${c.owner}/${c.repo}/contents/${encodePath(path)}`;
 
-  const response = await fetch(url, {
+  const r = await fetch(url, {
     method: "PUT",
     headers: {
-      ...githubHeaders(env),
+      ...ghHeaders(env),
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      message: `Add APK build input: ${path}`,
-      branch: cfg.branch,
-      content: bytesToBase64(bytes)
+      message: `Upload APK build input ${path}`,
+      branch: c.branch,
+      content: toBase64(bytes)
     })
   });
 
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(
-      `GitHub upload failed (${response.status}): ${detail}`
-    );
+  if (!r.ok) {
+    throw new Error("GitHub upload failed: " + await r.text());
   }
-
-  return response.json();
 }
 
-async function dispatchWorkflow(env, inputs) {
-  const cfg = config(env);
+async function startBuild(env, inputs) {
+  const c = getConfig(env);
 
   const url =
-    `${API}/repos/${cfg.owner}/${cfg.repo}/actions/workflows/build-apk.yml/dispatches`;
+    `${API}/repos/${c.owner}/${c.repo}/actions/workflows/build-apk.yml/dispatches`;
 
-  const response = await fetch(url, {
+  const r = await fetch(url, {
     method: "POST",
     headers: {
-      ...githubHeaders(env),
+      ...ghHeaders(env),
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      ref: cfg.branch,
+      ref: c.branch,
       inputs
     })
   });
 
-  if (response.status !== 204) {
-    const detail = await response.text();
-    throw new Error(
-      `GitHub workflow dispatch failed (${response.status}): ${detail}`
-    );
+  if (r.status !== 204) {
+    throw new Error("Workflow start failed: " + await r.text());
   }
 }
 
-async function handleBuild(request, env) {
-  const cfg = config(env);
+async function build(request, env) {
   const form = await request.formData();
 
   const contentType = String(form.get("content_type") || "html");
@@ -127,75 +114,60 @@ async function handleBuild(request, env) {
   const packageName = String(
     form.get("package_name") || "com.jaydeb.htmlviewer"
   );
-  const versionName = String(form.get("version_name") || "1.0.0");
+  const versionName = String(form.get("version_name") || "1.0");
+
   const websiteUrl = String(form.get("website_url") || "").trim();
 
   if (!["html", "url", "website_zip"].includes(contentType)) {
-    return json({ error: "Invalid content_type." }, 400);
+    return reply({ error: "Invalid content type." }, 400);
   }
 
   if (!["normal", "website"].includes(appType)) {
-    return json({ error: "Invalid app_type." }, 400);
+    return reply({ error: "Invalid app type." }, 400);
   }
 
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(packageName)) {
-    return json({ error: "Invalid package name." }, 400);
+    return reply({ error: "Invalid package name." }, 400);
   }
 
   if (contentType === "url" &&
       !/^https?:\/\/.+/i.test(websiteUrl)) {
-    return json({ error: "A valid website URL is required." }, 400);
+    return reply({ error: "Website URL is invalid." }, 400);
   }
 
-  const buildId = crypto.randomUUID();
-  const basePath = `build-input/${buildId}`;
+  const id = crypto.randomUUID();
+  const folder = `build-input/${id}`;
 
   if (contentType === "html") {
-    const htmlValue = form.get("html");
+    const html = form.get("html");
 
-    if (!htmlValue) {
-      return json({ error: "HTML content is missing." }, 400);
+    if (!html) {
+      return reply({ error: "HTML content missing." }, 400);
     }
 
-    let htmlBytes;
+    const bytes = typeof html === "string"
+      ? new TextEncoder().encode(html)
+      : new Uint8Array(await html.arrayBuffer());
 
-    if (typeof htmlValue === "string") {
-      htmlBytes = new TextEncoder().encode(htmlValue);
-    } else if (htmlValue instanceof File) {
-      htmlBytes = new Uint8Array(await htmlValue.arrayBuffer());
-    } else {
-      return json({ error: "Invalid HTML input." }, 400);
+    if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
+      return reply({ error: "HTML file size invalid." }, 400);
     }
 
-    if (htmlBytes.length === 0 || htmlBytes.length > 20 * 1024 * 1024) {
-      return json({ error: "HTML file is empty or exceeds 20 MB." }, 400);
-    }
-
-    await uploadToGitHub(
-      env,
-      `${basePath}/website.html`,
-      htmlBytes
-    );
+    await uploadFile(env, `${folder}/website.html`, bytes);
   }
 
   if (contentType === "website_zip") {
-    const zipFile =
-      form.get("website_zip") || form.get("file");
+    const zip = form.get("website_zip") || form.get("file");
 
-    if (!(zipFile instanceof File)) {
-      return json({ error: "Website ZIP file is missing." }, 400);
+    if (!(zip instanceof File) || !zip.size ||
+        zip.size > 20 * 1024 * 1024) {
+      return reply({ error: "Website ZIP missing or too large." }, 400);
     }
 
-    if (zipFile.size === 0 || zipFile.size > 20 * 1024 * 1024) {
-      return json({ error: "ZIP file is empty or exceeds 20 MB." }, 400);
-    }
-
-    const zipBytes = new Uint8Array(await zipFile.arrayBuffer());
-
-    await uploadToGitHub(
+    await uploadFile(
       env,
-      `${basePath}/website_zip.zip`,
-      zipBytes
+      `${folder}/website_zip.zip`,
+      new Uint8Array(await zip.arrayBuffer())
     );
   }
 
@@ -203,150 +175,125 @@ async function handleBuild(request, env) {
 
   if (icon instanceof File && icon.size > 0) {
     if (icon.size > 5 * 1024 * 1024) {
-      return json({ error: "Icon exceeds 5 MB." }, 400);
+      return reply({ error: "Icon too large." }, 400);
     }
 
-    const extension =
-      (icon.name.split(".").pop() || "png").toLowerCase();
+    const ext = (icon.name.split(".").pop() || "png").toLowerCase();
 
-    if (!["png", "jpg", "jpeg", "webp"].includes(extension)) {
-      return json({ error: "Unsupported icon format." }, 400);
+    if (!["png", "jpg", "jpeg", "webp"].includes(ext)) {
+      return reply({ error: "Unsupported icon format." }, 400);
     }
 
-    const iconBytes = new Uint8Array(await icon.arrayBuffer());
-
-    await uploadToGitHub(
+    await uploadFile(
       env,
-      `${basePath}/icon/icon.${extension}`,
-      iconBytes
+      `${folder}/icon/icon.${ext}`,
+      new Uint8Array(await icon.arrayBuffer())
     );
   }
 
-  await dispatchWorkflow(env, {
+  await startBuild(env, {
     content_type: contentType,
     app_type: appType,
     app_name: appName.slice(0, 80),
     package_name: packageName,
     version_name: versionName.slice(0, 30),
-    build_id: buildId,
+    build_id: id,
     website_url: contentType === "url" ? websiteUrl : ""
   });
 
-  return json({
+  return reply({
     success: true,
-    build_id: buildId,
-    message: "APK build started."
+    build_id: id,
+    message: "Build started."
   });
 }
 
-async function handleStatus(request, env) {
-  const cfg = config(env);
-  const url = new URL(request.url);
-  const buildId = url.searchParams.get("build_id");
+async function status(request, env) {
+  const c = getConfig(env);
+  const id = new URL(request.url).searchParams.get("build_id");
 
-  if (!validBuildId(buildId)) {
-    return json({ error: "Invalid build_id." }, 400);
+  if (!validId(id)) {
+    return reply({ error: "Invalid build ID." }, 400);
   }
 
-  const endpoint =
-    `${API}/repos/${cfg.owner}/${cfg.repo}/actions/workflows/build-apk.yml/runs?branch=${encodeURIComponent(cfg.branch)}&event=workflow_dispatch&per_page=100`;
+  const url =
+    `${API}/repos/${c.owner}/${c.repo}/actions/workflows/build-apk.yml/runs?branch=${encodeURIComponent(c.branch)}&event=workflow_dispatch&per_page=100`;
 
-  const response = await fetch(endpoint, {
-    headers: githubHeaders(env)
-  });
+  const r = await fetch(url, { headers: ghHeaders(env) });
 
-  if (!response.ok) {
-    return json({
-      error: "Could not read GitHub build status.",
-      details: await response.text()
-    }, 502);
+  if (!r.ok) {
+    return reply({ error: "GitHub status request failed." }, 502);
   }
 
-  const data = await response.json();
+  const data = await r.json();
 
   const run = (data.workflow_runs || []).find(item =>
-    String(item.display_title || "").includes(buildId)
+    String(item.display_title || "").includes(id)
   );
 
   if (!run) {
-    return json({
-      build_id: buildId,
+    return reply({
+      build_id: id,
       status: "queued",
-      conclusion: null,
-      message: "Waiting for GitHub Actions to start."
+      conclusion: null
     });
   }
 
-  return json({
-    build_id: buildId,
+  return reply({
+    build_id: id,
     status: run.status,
     conclusion: run.conclusion,
     run_url: run.html_url
   });
 }
 
-async function handleDownload(request, env) {
-  const cfg = config(env);
-  const url = new URL(request.url);
-  const buildId = url.searchParams.get("build_id");
+async function download(request, env) {
+  const c = getConfig(env);
+  const id = new URL(request.url).searchParams.get("build_id");
 
-  if (!validBuildId(buildId)) {
-    return json({ error: "Invalid build_id." }, 400);
+  if (!validId(id)) {
+    return reply({ error: "Invalid build ID." }, 400);
   }
 
-  const releaseUrl =
-    `${API}/repos/${cfg.owner}/${cfg.repo}/releases/tags/apk-${buildId}`;
+  const url =
+    `${API}/repos/${c.owner}/${c.repo}/releases/tags/apk-${id}`;
 
-  const releaseResponse = await fetch(releaseUrl, {
-    headers: githubHeaders(env)
-  });
+  const r = await fetch(url, { headers: ghHeaders(env) });
 
-  if (releaseResponse.status === 404) {
-    return json({
-      error: "APK release is not ready yet."
-    }, 404);
+  if (r.status === 404) {
+    return reply({ error: "APK is not ready yet." }, 404);
   }
 
-  if (!releaseResponse.ok) {
-    return json({
-      error: "Could not find APK release.",
-      details: await releaseResponse.text()
-    }, 502);
+  if (!r.ok) {
+    return reply({ error: "Could not find APK release." }, 502);
   }
 
-  const release = await releaseResponse.json();
-
-  const asset = (release.assets || []).find(item =>
-    item.name === "LT.apk"
-  );
+  const release = await r.json();
+  const asset = (release.assets || []).find(a => a.name === "LT.apk");
 
   if (!asset) {
-    return json({ error: "LT.apk asset not found." }, 404);
+    return reply({ error: "LT.apk not found in release." }, 404);
   }
 
-  const apkResponse = await fetch(asset.url, {
+  const apk = await fetch(asset.url, {
     headers: {
-      ...githubHeaders(env),
+      ...ghHeaders(env),
       "Accept": "application/octet-stream"
     },
     redirect: "follow"
   });
 
-  if (!apkResponse.ok) {
-    return json({
-      error: "Could not download APK from GitHub.",
-      details: await apkResponse.text()
-    }, 502);
+  if (!apk.ok) {
+    return reply({ error: "APK download failed." }, 502);
   }
 
-  return new Response(apkResponse.body, {
+  return new Response(apk.body, {
     status: 200,
     headers: {
-      ...CORS_HEADERS,
+      ...CORS,
       "Content-Type": "application/vnd.android.package-archive",
       "Content-Disposition":
-        `attachment; filename="HTML-TOOL-PRO-${buildId}.apk"`,
-      "Cache-Control": "no-store"
+        `attachment; filename="HTML-TOOL-PRO-${id}.apk"`
     }
   });
 }
@@ -354,32 +301,29 @@ async function handleDownload(request, env) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: CORS_HEADERS
-      });
+      return new Response(null, { status: 204, headers: CORS });
     }
 
     try {
-      const url = new URL(request.url);
+      const path = new URL(request.url).pathname;
 
-      if (url.pathname === "/api/build" && request.method === "POST") {
-        return await handleBuild(request, env);
+      if (path === "/api/build" && request.method === "POST") {
+        return await build(request, env);
       }
 
-      if (url.pathname === "/api/status" && request.method === "GET") {
-        return await handleStatus(request, env);
+      if (path === "/api/status" && request.method === "GET") {
+        return await status(request, env);
       }
 
-      if (url.pathname === "/api/download" && request.method === "GET") {
-        return await handleDownload(request, env);
+      if (path === "/api/download" && request.method === "GET") {
+        return await download(request, env);
       }
 
-      return json({ error: "API route not found." }, 404);
+      return reply({ error: "API route not found." }, 404);
 
     } catch (error) {
-      return json({
-        error: error.message || "Internal Worker error."
+      return reply({
+        error: error.message || "Worker error."
       }, 500);
     }
   }
