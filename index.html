@@ -445,7 +445,7 @@ throw new Error(x.error||"Download failed");
 const blob=await r.blob();
 const a=document.createElement("a");
 a.href=URL.createObjectURL(blob);
-a.download="HTML-TOOL-PRO-"+activeBuildId+".zip";
+a.download="HTML-TOOL-PRO-"+activeBuildId+".apk";
 a.click();
 setTimeout(()=>URL.revokeObjectURL(a.href),3000);
 }catch(e){
